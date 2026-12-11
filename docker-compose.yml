@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    container_name: bamboo-paper-rank-app
+    ports:
+      - "18490:18490"
+    environment:
+      - PYTHONPATH=/app/src
+      - BAMBOO_RANK_DB_PATH=/tmp/bamboo_paper_rank.db
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18490/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3

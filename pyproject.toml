@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bamboo-paper-rank"
+version = "0.1.0"
+description = "Deterministic micro-batch ranking and feature aggregation engine for rare ancient-book conservation bamboo paper retrieval."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

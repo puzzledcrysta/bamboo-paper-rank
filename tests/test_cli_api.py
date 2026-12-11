@@ -27,6 +27,8 @@ class TestCliAndHttpApi(unittest.TestCase):
 
         fault_out = run_fault_replay_command(seed=202611)
         self.assertTrue(fault_out["passed"])
+        self.assertTrue(fault_out["missing_weights"]["passed"])  # type: ignore[index]
+        self.assertTrue(fault_out["rollback_isolation"]["stale_checkpoint_rejected"])  # type: ignore[index]
 
     def test_http_dispatch_healthz_routes_and_profiles(self) -> None:
         app = BambooPaperHttpApp()
@@ -103,6 +105,12 @@ class TestCliAndHttpApi(unittest.TestCase):
             )
             self.assertEqual(st_rb, 200)
             self.assertEqual(body_rb["active_profile_version"], 1)
+            self.assertIsNotNone(body_rb["rollback_id"])
+
+            st_a, body_a = app.dispatch("GET", "/api/paper/audit?limit=5")
+            self.assertEqual(st_a, 200)
+            self.assertEqual(body_a["rollback_count"], 1)
+            self.assertEqual(body_a["rollback_events"][0]["reason"], "revert v2")
         finally:
             app.close()
 

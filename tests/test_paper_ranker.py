@@ -154,6 +154,63 @@ class TestPaperRanker(unittest.TestCase):
         finally:
             db.close()
 
+    def test_missing_pinned_checkpoint_keeps_safety_review_but_blocks_update(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            cands, cutoff_ts = generate_conservation_dataset(num_queries=3, lots_per_query=5, seed=61)
+            ranker = PaperRankerService(archive_db=db)
+            db.publish_profile_version(
+                feature_means=(1.5, 27.0, 25.0, 2.2, 7.8, 3.0),
+                feature_scales=(0.35, 5.0, 6.0, 0.45, 0.5, 2.1),
+                expected_revision=1,
+            )
+            db._conn.execute("DELETE FROM ranker_checkpoints WHERE profile_version = 1")
+
+            res = ranker.run_batch(
+                batch_id="missing-ckpt",
+                raw_candidates=cands,
+                cutoff_ts=cutoff_ts,
+                profile_version=1,
+                apply_update=True,
+            )
+            # Safety review still runs over the pinned profile version.
+            self.assertEqual(res.profile_version, 1)
+            self.assertIsNotNone(res.safety_verdict)
+            self.assertGreater(len(res.quarantined_records), 0)
+            # But the weights cannot be proven to belong to v1: no old-version ranking is delivered,
+            # and no checkpoint update is produced from unverified weights.
+            self.assertFalse(res.weights_verified)
+            self.assertEqual(res.resolution_reason, "MISSING_PINNED_CHECKPOINT")
+            self.assertIsNone(res.next_checkpoint)
+            self.assertIsNone(res.update_outcome)
+            self.assertEqual(res.pre_rankings, res.post_rankings)
+        finally:
+            db.close()
+
+    def test_pinned_checkpoint_is_reused_without_scanning_all_checkpoints(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            base = db.get_active_checkpoint()
+            cands, cutoff_ts = generate_conservation_dataset(num_queries=2, lots_per_query=4, seed=63)
+            db.publish_profile_version(
+                feature_means=(1.5, 27.0, 25.0, 2.2, 7.8, 3.0),
+                feature_scales=(0.35, 5.0, 6.0, 0.45, 0.5, 2.1),
+                expected_revision=1,
+            )
+            ranker = PaperRankerService(archive_db=db)
+            res = ranker.run_batch(
+                batch_id="pin-old",
+                raw_candidates=cands,
+                cutoff_ts=cutoff_ts,
+                profile_version=1,
+                apply_update=False,
+            )
+            self.assertTrue(res.weights_verified)
+            self.assertEqual(res.resolution_reason, "PINNED_CHECKPOINT")
+            self.assertEqual(res.base_checkpoint.checkpoint_id, base.checkpoint_id)
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

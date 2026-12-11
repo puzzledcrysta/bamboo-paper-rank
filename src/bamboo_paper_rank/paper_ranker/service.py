@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from typing import Sequence
 
-from bamboo_paper_rank.archive_db.contracts import RankerCheckpoint, RankProfile
+from bamboo_paper_rank.archive_db.contracts import ProfileNotFoundError, RankerCheckpoint, RankProfile
 from bamboo_paper_rank.archive_db.service import ArchiveDbService, compute_weights_digest
 from bamboo_paper_rank.fiber_norm.contracts import FEATURE_COUNT
 from bamboo_paper_rank.fiber_norm.service import FiberNormService
@@ -120,7 +120,7 @@ class PaperRankerService:
             rows = grouped[qid]
             rows.sort(
                 key=lambda p: (
-                    -round(p[0], 10),
+                    -round(p[0], 12),
                     p[1].normalized.candidate.mill_lot_id,
                     p[1].normalized.candidate.archive_shard_id,
                 )
@@ -161,6 +161,34 @@ class PaperRankerService:
             return self._reducer.finalize_reduction(merged)
         return self._reducer.reduce_direct(items, ckpt.weights, ckpt.bias, profile_version)
 
+    def _resolve_effective_checkpoint(
+        self,
+        pinned: RankProfile,
+        base_checkpoint: RankerCheckpoint | None,
+    ) -> tuple[RankerCheckpoint, bool, str]:
+        """Resolve weights for the pinned profile, never silently borrowing another version's weights.
+
+        Returns (checkpoint, weights_verified, resolution_reason). When the caller pins an old
+        profile version whose checkpoint no longer exists, the run must still execute so the
+        conservation safety review is never skipped, but the weights cannot be shown to belong to
+        the pinned version. In that case we fall back to the active checkpoint, mark the result as
+        unverified, and downstream commit gating refuses to deliver it as an old-version ranking.
+        """
+        active = self._db.get_active_checkpoint()
+        if base_checkpoint is not None:
+            if base_checkpoint.profile_version == pinned.profile_version:
+                return base_checkpoint, True, "EXPLICIT_CHECKPOINT"
+            return base_checkpoint, False, "EXPLICIT_CHECKPOINT_PROFILE_MISMATCH"
+
+        if active.profile_version == pinned.profile_version:
+            return active, True, "ACTIVE_CHECKPOINT"
+
+        try:
+            pinned_ckpt = self._db.get_checkpoint_for_profile(pinned.profile_version)
+        except ProfileNotFoundError:
+            return active, False, "MISSING_PINNED_CHECKPOINT"
+        return pinned_ckpt, True, "PINNED_CHECKPOINT"
+
     def run_batch(
         self,
         *,
@@ -176,11 +204,7 @@ class PaperRankerService:
     ) -> PaperRankResult:
         """Execute full intake -> norm -> gate -> reduce -> update -> top-K pipeline."""
         pinned: RankProfile = self._norm.resolve_profile(profile_version=profile_version)
-        ckpt = base_checkpoint or self._db.get_active_checkpoint()
-        if ckpt.profile_version != pinned.profile_version:
-            matching = [c for c in self._db.list_checkpoints() if c.profile_version == pinned.profile_version]
-            if matching:
-                ckpt = matching[-1]
+        ckpt, weights_verified, resolution_reason = self._resolve_effective_checkpoint(pinned, base_checkpoint)
 
         intake_res = self._intake.ingest_candidates(raw_candidates, cutoff_ts=cutoff_ts)
         norm_rep = self._norm.normalize_batch(intake_res.candidates, profile=pinned)
@@ -190,7 +214,7 @@ class PaperRankerService:
 
         update_outcome: WeightUpdateOutcome | None = None
         next_ckpt: RankerCheckpoint | None = None
-        if apply_update and reduction.active_count > 0 and not gate_rep.verdict.hold_batch:
+        if apply_update and reduction.active_count > 0 and not gate_rep.verdict.hold_batch and weights_verified:
             update_outcome, next_ckpt = self.apply_gradient_step(ckpt, reduction)
             post_rankings = self.score_and_rank_candidates(gate_rep.items, next_ckpt.weights, next_ckpt.bias, top_k=top_k)
         else:
@@ -199,4 +223,5 @@ class PaperRankerService:
         return PaperRankResult(
             batch_id, pinned.profile_version, ckpt, next_ckpt, intake_res.stats,
             gate_rep.verdict, reduction, update_outcome, pre_rankings, post_rankings, gate_rep.quarantined_records,
+            weights_verified, resolution_reason,
         )

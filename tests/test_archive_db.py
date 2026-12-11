@@ -12,6 +12,7 @@ from bamboo_paper_rank.archive_db import (
     ProfileNotFoundError,
     QuarantinedLotRecord,
     RankerCheckpoint,
+    StaleCheckpointError,
 )
 
 
@@ -182,6 +183,104 @@ class TestArchiveDb(unittest.TestCase):
             commits = db.list_recent_commits(limit=10)
             self.assertEqual(len(commits), 1)
             self.assertEqual(commits[0].commit_key, "ck-list-1")
+        finally:
+            db.close()
+
+    def test_rollback_persists_reason_in_same_transaction(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            v1_ckpt = db.get_active_checkpoint()
+            db.publish_profile_version(
+                feature_means=(1.5, 27.0, 25.0, 2.2, 7.8, 3.0),
+                feature_scales=(0.35, 5.0, 6.0, 0.45, 0.5, 2.1),
+                expected_revision=1,
+            )
+            rb = db.rollback_to_version(1, v1_ckpt.checkpoint_id, reason="restore verified v1")
+            events = db.list_rollback_events(limit=5)
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            self.assertEqual(event.previous_profile_version, 2)
+            self.assertEqual(event.active_profile_version, 1)
+            self.assertEqual(event.active_checkpoint_id, v1_ckpt.checkpoint_id)
+            self.assertEqual(event.reason, "restore verified v1")
+            self.assertEqual(event.revision, rb.revision)
+        finally:
+            db.close()
+
+    def test_failed_rollback_does_not_persist_reason(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            v1_ckpt = db.get_active_checkpoint()
+            db.publish_profile_version(
+                feature_means=(1.5, 27.0, 25.0, 2.2, 7.8, 3.0),
+                feature_scales=(0.35, 5.0, 6.0, 0.45, 0.5, 2.1),
+                expected_revision=1,
+            )
+            with self.assertRaises(RuntimeError):
+                db.rollback_to_version(
+                    target_profile_version=1,
+                    target_checkpoint_id=v1_ckpt.checkpoint_id,
+                    reason="should not persist",
+                    simulate_failure=True,
+                )
+            self.assertEqual(db.list_rollback_events(limit=5), [])
+            self.assertEqual(db.get_active_profile().profile_version, 2)
+        finally:
+            db.close()
+
+    def test_in_flight_checkpoint_rejected_after_rollback(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            v1_ckpt = db.get_active_checkpoint()
+            db.publish_profile_version(
+                feature_means=(1.5, 27.0, 25.0, 2.2, 7.8, 3.0),
+                feature_scales=(0.35, 5.0, 6.0, 0.45, 0.5, 2.1),
+                expected_revision=1,
+            )
+            # An in-flight request pinned to v2 computed its next checkpoint before the rollback.
+            stale_ckpt = RankerCheckpoint(
+                checkpoint_id="ckpt-v2-inflight",
+                profile_version=2,
+                step_index=1,
+                weights=(-0.4, -0.2, -0.3, 0.5, 0.45, -0.8),
+                bias=6.1,
+                learning_rate=0.08,
+                digest="abcd1234",
+            )
+            db.rollback_to_version(1, v1_ckpt.checkpoint_id, reason="revert drift")
+            with self.assertRaises(StaleCheckpointError):
+                db.commit_ranker_update(
+                    commit_key="ck-inflight",
+                    batch_id="b-inflight",
+                    profile_version=2,
+                    checkpoint=stale_ckpt,
+                    expected_revision=None,
+                    status="COMMITTED",
+                    summary={},
+                )
+            # The rollback state must be untouched: v1 profile with its own v1 checkpoint.
+            active_p = db.get_active_profile()
+            active_c = db.get_active_checkpoint()
+            self.assertEqual(active_p.profile_version, 1)
+            self.assertEqual(active_c.checkpoint_id, v1_ckpt.checkpoint_id)
+            self.assertEqual(active_c.profile_version, 1)
+            self.assertIsNone(db.get_commit_entry("ck-inflight"))
+        finally:
+            db.close()
+
+    def test_checkpoint_for_profile_is_deterministic_on_created_at_tie(self) -> None:
+        db = ArchiveDbService(":memory:")
+        try:
+            v1 = db.get_active_checkpoint()
+            db._conn.execute("BEGIN IMMEDIATE")
+            db._conn.execute(
+                "INSERT INTO ranker_checkpoints VALUES (?,1,1,?,?,0.08,?,0,?)",
+                ("ckpt-v1-s0001-aaaa", "[0.1,0.1,0.1,0.1,0.1,0.1]", 6.1, "digestx", v1.created_at),
+            )
+            db._conn.execute("COMMIT")
+            chosen = db.get_checkpoint_for_profile(1)
+            # Tie on created_at: must pick the higher step deterministically, not insertion order.
+            self.assertEqual(chosen.checkpoint_id, "ckpt-v1-s0001-aaaa")
         finally:
             db.close()
 

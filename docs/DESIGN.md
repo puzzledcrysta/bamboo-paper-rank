@@ -51,13 +51,14 @@ $$g_{\text{pair},q} = 2\Big(W_q \sum_{i} w_i r_i x_i - \Big(\sum_{i} w_i r_i\Big
 
 ## 4. 状态持久化与并发回滚机制
 
-`archive_db` 使用 SQLite WAL 模式维护 4 张核心表：
+`archive_db` 使用 SQLite WAL 模式维护 5 张核心表：
 - `rank_profile_versions`：特征均值、缩放尺度、大偏移基准锚点、安全 pH/ΔE 阈值及单调 `revision`。
 - `ranker_checkpoints`：权重向量、偏置、步长计数、参数摘要与活跃标记。
 - `query_commit_log`：以 `commit_key` 为主键，防止网络重试引发重复梯度更新。
 - `quarantined_lots`：记录被安全门控拦截的酸性或高色差纸样。
+- `rollback_log`：与版本切换同一原子事务写入的回滚审计记录（前/后版本与检查点、原因、`revision`）。
 
-所有写路径均包裹在 `BEGIN IMMEDIATE` 事务内：若 `expected_revision` 与数据库当前修订号不符则立即抛出乐观锁冲突错误；回滚至历史版本时同时切换活跃配置与对应检查点，避免中间态读出混用参数。
+所有写路径均包裹在 `BEGIN IMMEDIATE` 事务内：若 `expected_revision` 与数据库当前修订号不符则立即抛出乐观锁冲突错误；回滚至历史版本时同时切换活跃配置与对应检查点，避免中间态读出混用参数。提交检查点前校验其 `profile_version` 与当前活跃配置一致，若在途请求基于已被回滚替换的版本则抛出 `StaleCheckpointError`，杜绝“回滚后的生效版本被在途请求改掉”。回滚原因在同一事务内持久化，保证对账可追溯。活跃检查点查询按 `(step_index DESC, created_at DESC, checkpoint_id DESC)` 单次索引访问，平局确定、版本频繁切换时耗时与峰值内存均不随检查点数量增长。
 
 ## 5. 二期演进预留边界
 

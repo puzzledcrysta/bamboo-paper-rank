@@ -32,6 +32,25 @@ class ProfileNotFoundError(ArchiveDbError):
     """Raised when a requested rank profile version or checkpoint does not exist."""
 
 
+class StaleCheckpointError(ArchiveDbError):
+    """Raised when an in-flight checkpoint targets a profile version that is not active.
+
+    After a concurrent rollback, an in-flight request computed against the pre-rollback
+    profile version must never be allowed to swap in its checkpoint: doing so would keep the
+    rolled-back profile active while replacing its weights, producing a mixed, unverifiable
+    state. The commit is therefore rejected instead of silently mutating the effective version.
+    """
+
+    def __init__(self, checkpoint_profile_version: int, active_profile_version: int) -> None:
+        self.checkpoint_profile_version = checkpoint_profile_version
+        self.active_profile_version = active_profile_version
+        super().__init__(
+            "Stale checkpoint for profile "
+            f"v{checkpoint_profile_version} cannot be activated while profile "
+            f"v{active_profile_version} is active"
+        )
+
+
 @dataclass(frozen=True)
 class RankProfile:
     """Versioned bamboo-paper feature normalization and conservation safety thresholds."""
@@ -103,6 +122,23 @@ class QuarantinedLotRecord:
     alkaline_ph: float
     cie_lab_delta_e: float
     created_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RollbackLogEntry:
+    """Persisted reconciliation record for one atomic rollback event."""
+
+    rollback_id: int
+    previous_profile_version: int
+    previous_checkpoint_id: str
+    active_profile_version: int
+    active_checkpoint_id: str
+    reason: str
+    revision: int
+    created_at: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

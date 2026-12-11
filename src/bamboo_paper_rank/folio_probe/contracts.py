@@ -39,12 +39,32 @@ class RollbackProbeReport:
     failed_rollback_clean: bool
     atomic_rollback_verified: bool
     post_rollback_parity_verified: bool
+    stale_checkpoint_rejected: bool
+    reason_persisted: bool
     active_profile_after: int
     active_checkpoint_after: str
     final_revision: int
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class MissingWeightsProbeReport:
+    """Outcome of safety-review-still-runs-but-unverified-rankings-are-blocked replay."""
+
+    passed: bool
+    safety_review_ran: bool
+    rankings_not_delivered: bool
+    update_blocked: bool
+    commit_held: bool
+    hold_reasons: tuple[str, ...]
+    resolution_reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["hold_reasons"] = list(self.hold_reasons)
+        return d
 
 
 @dataclass(frozen=True)

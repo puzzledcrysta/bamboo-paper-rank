@@ -7,7 +7,7 @@ import time
 import tracemalloc
 from typing import Sequence
 
-from bamboo_paper_rank.archive_db.contracts import OptimisticLockError
+from bamboo_paper_rank.archive_db.contracts import OptimisticLockError, StaleCheckpointError
 from bamboo_paper_rank.archive_db.service import ArchiveDbService
 from bamboo_paper_rank.fiber_norm.service import FiberNormService
 from bamboo_paper_rank.folio_intake.contracts import FolioCandidate
@@ -19,6 +19,7 @@ from bamboo_paper_rank.rank_audit.service import RankAuditService
 
 from .contracts import (
     FiveModeParityReport,
+    MissingWeightsProbeReport,
     RollbackProbeReport,
     StreamingMemoryReport,
 )
@@ -183,6 +184,13 @@ class FolioProbeService:
             except OptimisticLockError:
                 stale_rejected = True
 
+            # A request pinned to the soon-to-be-rolled-back v2 is still in flight when the rollback
+            # lands; it must not be able to activate a v2 checkpoint over the restored v1 profile.
+            v2_in_flight = ranker.run_batch(
+                batch_id="rb-stale-v2", raw_candidates=candidates, cutoff_ts=cutoff_ts,
+                profile_version=2, base_checkpoint=v2_ckpt, apply_update=True,
+            )
+
             failed_rb_clean = False
             try:
                 db.rollback_to_version(1, v1_ckpt.checkpoint_id, "simulated failure", simulate_failure=True)
@@ -199,15 +207,74 @@ class FolioProbeService:
             atomic_ok = (
                 active_p.profile_version == 1 and active_c.checkpoint_id == v1_ckpt.checkpoint_id and rb.revision == rev_v2 + 1
             )
+            # The rollback reason must be durable in the same transaction as the version switch,
+            # otherwise reconciliation cannot attribute the version change to its cause.
+            reason_persisted = any(
+                e.reason == "restore verified v1 calibration" and e.revision == rb.revision
+                for e in db.list_rollback_events(limit=5)
+            )
+            # An in-flight request computed against the pre-rollback version must not be able to
+            # re-activate its checkpoint after the rollback (that would mix versions in place).
+            stale_ckpt_rejected = False
+            try:
+                audit.commit_with_audit(v2_in_flight, commit_key="commit-stale-ckpt", expected_revision=None)
+            except StaleCheckpointError:
+                stale_ckpt_rejected = True
+            post_commit_p = db.get_active_profile()
+            post_commit_c = db.get_active_checkpoint()
+            stale_kept_consistent = (
+                post_commit_p.profile_version == 1 and post_commit_c.checkpoint_id == v1_ckpt.checkpoint_id
+                and post_commit_c.profile_version == 1
+            )
             post_rb = ranker.run_batch(
                 batch_id="rb-post", raw_candidates=candidates, cutoff_ts=cutoff_ts, apply_update=False
             )
             parity = audit.compare_parity(baseline_v1, post_rb, "post_rollback_v1")
 
             return RollbackProbeReport(
-                stale_rejected and failed_rb_clean and atomic_ok and parity.passed,
+                stale_rejected and failed_rb_clean and atomic_ok and parity.passed
+                and reason_persisted and stale_ckpt_rejected and stale_kept_consistent,
                 stale_rejected, failed_rb_clean, atomic_ok, parity.passed,
+                stale_ckpt_rejected, reason_persisted,
                 active_p.profile_version, active_c.checkpoint_id, db.get_current_revision(),
+            )
+        finally:
+            db.close()
+
+    def run_missing_weights_probe(self, seed: int = 202611) -> MissingWeightsProbeReport:
+        """Replay a missing old-version checkpoint: safety review runs, unverified rankings are blocked."""
+        db = ArchiveDbService(":memory:")
+        try:
+            ranker = PaperRankerService(archive_db=db)
+            audit = RankAuditService(archive_db=db)
+            candidates, cutoff_ts = generate_conservation_dataset(num_queries=4, lots_per_query=5, seed=seed)
+            rev_v1 = db.get_current_revision()
+            db.publish_profile_version(
+                (1.55, 27.5, 25.5, 2.05, 7.7, 3.6), (0.40, 5.0, 6.0, 0.50, 0.60, 2.2), expected_revision=rev_v1
+            )
+            # Simulate the old v1 weights having been pruned while v2 is active.
+            db._conn.execute("DELETE FROM ranker_checkpoints WHERE profile_version = 1")
+
+            res = ranker.run_batch(
+                batch_id="rb-missing", raw_candidates=candidates, cutoff_ts=cutoff_ts,
+                profile_version=1, apply_update=True,
+            )
+            outcome = audit.commit_with_audit(
+                res, commit_key="commit-missing-weights", expected_revision=db.get_current_revision()
+            )
+            safety_review_ran = res.safety_verdict is not None and res.quarantined_records is not None
+            update_blocked = res.next_checkpoint is None and res.update_outcome is None
+            rankings_not_delivered = not res.weights_verified and res.resolution_reason == "MISSING_PINNED_CHECKPOINT"
+            commit_held = (
+                outcome.audit.hold_recommended
+                and "WEIGHTS_UNVERIFIED_FOR_PINNED_PROFILE" in outcome.audit.hold_reasons
+                and outcome.commit_entry.status == "HELD"
+            )
+            active_unchanged = db.get_active_checkpoint().profile_version == 2
+            return MissingWeightsProbeReport(
+                safety_review_ran and update_blocked and rankings_not_delivered and commit_held and active_unchanged,
+                safety_review_ran, rankings_not_delivered, update_blocked, commit_held,
+                outcome.audit.hold_reasons, res.resolution_reason,
             )
         finally:
             db.close()

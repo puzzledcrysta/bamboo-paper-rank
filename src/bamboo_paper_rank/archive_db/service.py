@@ -17,7 +17,9 @@ from .contracts import (
     QuarantinedLotRecord,
     RankerCheckpoint,
     RankProfile,
+    RollbackLogEntry,
     RollbackResult,
+    StaleCheckpointError,
 )
 
 DEFAULT_MEANS: tuple[float, ...] = (1.45, 26.5, 24.0, 2.15, 7.8, 3.2)
@@ -45,6 +47,15 @@ CREATE TABLE IF NOT EXISTS quarantined_lots (
     quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, folio_query_id TEXT NOT NULL,
     mill_lot_id TEXT NOT NULL, reason_code TEXT NOT NULL, severity TEXT NOT NULL,
     alkaline_ph REAL NOT NULL, cie_lab_delta_e REAL NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS rollback_log (
+    rollback_id INTEGER PRIMARY KEY AUTOINCREMENT, previous_profile_version INTEGER NOT NULL,
+    previous_checkpoint_id TEXT NOT NULL, active_profile_version INTEGER NOT NULL,
+    active_checkpoint_id TEXT NOT NULL, reason TEXT NOT NULL, revision INTEGER NOT NULL,
+    created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_ckpt_profile_step ON ranker_checkpoints(profile_version, step_index DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_commit_created ON query_commit_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_profile_active ON rank_profile_versions(is_active) WHERE is_active = 1;
+CREATE INDEX IF NOT EXISTS idx_ckpt_active ON ranker_checkpoints(is_active) WHERE is_active = 1;
 """
 
 
@@ -172,14 +183,36 @@ class ArchiveDbService:
 
     def get_active_checkpoint(self) -> RankerCheckpoint:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM ranker_checkpoints WHERE is_active = 1 LIMIT 1").fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM ranker_checkpoints WHERE is_active = 1 "
+                "ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC LIMIT 1"
+            ).fetchone()
             if row is None:
                 raise ProfileNotFoundError("No active ranker checkpoint found")
             return self._to_ckpt(row)
 
+    def get_checkpoint_for_profile(self, profile_version: int) -> RankerCheckpoint:
+        """Return the most advanced checkpoint for a pinned profile in a single indexed query.
+
+        Deterministic on (step_index DESC, created_at DESC, checkpoint_id DESC) so ties no longer
+        depend on insertion/row order, and O(log n) instead of materializing every checkpoint.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ranker_checkpoints WHERE profile_version = ? "
+                "ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC LIMIT 1",
+                (int(profile_version),),
+            ).fetchone()
+            if row is None:
+                raise ProfileNotFoundError(f"No checkpoint exists for profile version {profile_version}")
+            return self._to_ckpt(row)
+
     def list_checkpoints(self) -> list[RankerCheckpoint]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM ranker_checkpoints ORDER BY created_at ASC, step_index ASC").fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM ranker_checkpoints "
+                "ORDER BY created_at ASC, step_index ASC, checkpoint_id ASC"
+            ).fetchall()
             return [self._to_ckpt(r) for r in rows]
 
     def publish_profile_version(
@@ -210,7 +243,7 @@ class ArchiveDbService:
                 step_idx = int(prev["step_index"]) if prev else 0
                 lr = float(prev["learning_rate"]) if prev else 0.05
 
-                self._conn.execute("UPDATE rank_profile_versions SET is_active = 0")
+                self._conn.execute("UPDATE rank_profile_versions SET is_active = 0 WHERE is_active = 1")
                 self._conn.execute(
                     "INSERT INTO rank_profile_versions VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
                     (next_ver, json.dumps(list(feature_means)), json.dumps(list(feature_scales)),
@@ -218,7 +251,7 @@ class ArchiveDbService:
                 )
                 ckpt_id = f"ckpt-profile-v{next_ver}-r{next_rev}"
                 digest = compute_weights_digest(weights, bias, next_ver)
-                self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0")
+                self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0 WHERE is_active = 1")
                 self._conn.execute(
                     "INSERT INTO ranker_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
                     (ckpt_id, next_ver, step_idx, json.dumps(list(weights)), bias, lr, digest, now),
@@ -262,8 +295,18 @@ class ArchiveDbService:
                     raise ProfileNotFoundError(f"Profile version {profile_version} not found")
                 next_rev = cur_rev
                 if checkpoint is not None and status == "COMMITTED":
+                    active_row = self._conn.execute(
+                        "SELECT profile_version FROM rank_profile_versions WHERE is_active = 1 LIMIT 1"
+                    ).fetchone()
+                    active_version = int(active_row["profile_version"]) if active_row else -1
+                    if int(checkpoint.profile_version) != active_version:
+                        # A concurrent rollback changed the effective profile after this request
+                        # pinned its version. Activating the in-flight checkpoint here would leave
+                        # the rolled-back profile active while swapping in stale weights, so the
+                        # write is refused rather than silently corrupting the effective version.
+                        raise StaleCheckpointError(int(checkpoint.profile_version), active_version)
                     next_rev = cur_rev + 1
-                    self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0")
+                    self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0 WHERE is_active = 1")
                     self._conn.execute(
                         "INSERT INTO ranker_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
                         (checkpoint.checkpoint_id, checkpoint.profile_version, checkpoint.step_index,
@@ -272,7 +315,10 @@ class ArchiveDbService:
                     self._conn.execute("UPDATE db_state_meta SET revision = ?, updated_at = ? WHERE singleton_id = 1", (next_rev, now))
                     active_ckpt_id = checkpoint.checkpoint_id
                 else:
-                    cur = self._conn.execute("SELECT checkpoint_id FROM ranker_checkpoints WHERE is_active = 1 LIMIT 1").fetchone()
+                    cur = self._conn.execute(
+                        "SELECT checkpoint_id FROM ranker_checkpoints WHERE is_active = 1 "
+                        "ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC LIMIT 1"
+                    ).fetchone()
                     active_ckpt_id = str(cur["checkpoint_id"]) if cur else ""
                 for lot in quarantined_lots:
                     self._conn.execute(
@@ -305,6 +351,11 @@ class ArchiveDbService:
             try:
                 prev_row = self._conn.execute("SELECT profile_version FROM rank_profile_versions WHERE is_active = 1 LIMIT 1").fetchone()
                 prev_ver = int(prev_row["profile_version"]) if prev_row else 0
+                prev_ckpt_row = self._conn.execute(
+                    "SELECT checkpoint_id FROM ranker_checkpoints WHERE is_active = 1 "
+                    "ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC LIMIT 1"
+                ).fetchone()
+                prev_ckpt_id = str(prev_ckpt_row["checkpoint_id"]) if prev_ckpt_row else ""
                 if not self._conn.execute("SELECT 1 FROM rank_profile_versions WHERE profile_version = ?", (int(target_profile_version),)).fetchone():
                     raise ProfileNotFoundError(f"Target profile version {target_profile_version} missing")
                 if target_checkpoint_id:
@@ -315,25 +366,49 @@ class ArchiveDbService:
                         raise ProfileNotFoundError(f"Checkpoint {target_checkpoint_id} does not belong to profile v{target_profile_version}")
                 else:
                     ckpt_row = self._conn.execute(
-                        "SELECT checkpoint_id FROM ranker_checkpoints WHERE profile_version = ? ORDER BY step_index DESC, created_at DESC LIMIT 1",
+                        "SELECT checkpoint_id FROM ranker_checkpoints WHERE profile_version = ? "
+                        "ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC LIMIT 1",
                         (int(target_profile_version),),
                     ).fetchone()
                     if ckpt_row is None:
                         raise ProfileNotFoundError(f"No checkpoint exists for profile version {target_profile_version}")
                 chosen_ckpt = str(ckpt_row["checkpoint_id"])
                 next_rev = self._rev() + 1
-                self._conn.execute("UPDATE rank_profile_versions SET is_active = 0")
+                self._conn.execute("UPDATE rank_profile_versions SET is_active = 0 WHERE is_active = 1")
                 self._conn.execute("UPDATE rank_profile_versions SET is_active = 1 WHERE profile_version = ?", (int(target_profile_version),))
                 if simulate_failure:
                     raise RuntimeError("Simulated mid-rollback storage fault")
-                self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0")
+                self._conn.execute("UPDATE ranker_checkpoints SET is_active = 0 WHERE is_active = 1")
                 self._conn.execute("UPDATE ranker_checkpoints SET is_active = 1 WHERE checkpoint_id = ?", (chosen_ckpt,))
                 self._conn.execute("UPDATE db_state_meta SET revision = ?, updated_at = ? WHERE singleton_id = 1", (next_rev, now))
+                # Persist the rollback reason in the same atomic transaction so reconciliation can
+                # always attribute a version change to its cause instead of losing it with the POST.
+                self._conn.execute(
+                    "INSERT INTO rollback_log (previous_profile_version, previous_checkpoint_id, "
+                    "active_profile_version, active_checkpoint_id, reason, revision, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (prev_ver, prev_ckpt_id, int(target_profile_version), chosen_ckpt, str(reason), next_rev, now),
+                )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
             return RollbackResult(prev_ver, int(target_profile_version), chosen_ckpt, next_rev, reason)
+
+    def list_rollback_events(self, limit: int = 20) -> list[RollbackLogEntry]:
+        """Return persisted rollback reconciliation records, most recent first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM rollback_log ORDER BY rollback_id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            return [
+                RollbackLogEntry(
+                    int(r["rollback_id"]), int(r["previous_profile_version"]), str(r["previous_checkpoint_id"]),
+                    int(r["active_profile_version"]), str(r["active_checkpoint_id"]), str(r["reason"]),
+                    int(r["revision"]), float(r["created_at"]),
+                )
+                for r in rows
+            ]
 
     def list_recent_commits(self, limit: int = 20) -> list[CommitLogEntry]:
         with self._lock:

@@ -7,7 +7,9 @@ from .contracts import (
     QuarantinedLotRecord,
     RankerCheckpoint,
     RankProfile,
+    RollbackLogEntry,
     RollbackResult,
+    StaleCheckpointError,
 )
 from .service import ArchiveDbService, build_default_profile
 
@@ -19,6 +21,8 @@ __all__ = [
     "QuarantinedLotRecord",
     "RankProfile",
     "RankerCheckpoint",
+    "RollbackLogEntry",
     "RollbackResult",
+    "StaleCheckpointError",
     "build_default_profile",
 ]

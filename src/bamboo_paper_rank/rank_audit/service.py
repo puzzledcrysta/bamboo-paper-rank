@@ -115,6 +115,11 @@ class RankAuditService:
 
         if result.safety_verdict.hold_batch:
             reasons.append(result.safety_verdict.verdict_code)
+        if not result.weights_verified:
+            # Weights could not be proven to belong to the pinned profile version (e.g. the old
+            # checkpoint is missing). The safety review still ran, but the rankings must not be
+            # delivered as an old-version ranking nor allowed to advance a checkpoint.
+            reasons.append("WEIGHTS_UNVERIFIED_FOR_PINNED_PROFILE")
         if result.update_outcome is not None:
             if not math.isfinite(result.update_outcome.raw_grad_norm):
                 reasons.append("NON_FINITE_GRADIENT")
@@ -177,6 +182,8 @@ class RankAuditService:
             "metrics": audit.metrics.to_dict(),
             "active_count": result.reduction.active_count,
             "quarantined_count": len(result.quarantined_records),
+            "weights_verified": result.weights_verified,
+            "resolution_reason": result.resolution_reason,
         }
         entry, replayed, db_rev = self._db.commit_ranker_update(
             commit_key=commit_key,

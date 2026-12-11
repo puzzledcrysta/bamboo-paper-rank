@@ -36,7 +36,19 @@ class TestFolioProbe(unittest.TestCase):
         self.assertTrue(report.failed_rollback_clean)
         self.assertTrue(report.atomic_rollback_verified)
         self.assertTrue(report.post_rollback_parity_verified)
+        self.assertTrue(report.stale_checkpoint_rejected)
+        self.assertTrue(report.reason_persisted)
         self.assertEqual(report.active_profile_after, 1)
+
+    def test_missing_weights_probe_runs_safety_and_blocks_delivery(self) -> None:
+        probe = FolioProbeService()
+        report = probe.run_missing_weights_probe(seed=202611)
+        self.assertTrue(report.passed)
+        self.assertTrue(report.safety_review_ran)
+        self.assertTrue(report.rankings_not_delivered)
+        self.assertTrue(report.update_blocked)
+        self.assertTrue(report.commit_held)
+        self.assertIn("WEIGHTS_UNVERIFIED_FOR_PINNED_PROFILE", report.hold_reasons)
 
     def test_streaming_bounded_memory_benchmark(self) -> None:
         probe = FolioProbeService()

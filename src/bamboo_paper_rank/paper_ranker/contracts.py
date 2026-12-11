@@ -75,7 +75,13 @@ class WeightUpdateOutcome:
 
 @dataclass(frozen=True)
 class PaperRankResult:
-    """Complete output of an end-to-end micro-batch ranking and optional weight update run."""
+    """Complete output of an end-to-end micro-batch ranking and optional weight update run.
+
+    ``weights_verified`` records whether the effective weights could be proven to belong to the
+    pinned profile version. When an old-version checkpoint is missing, the run still performs the
+    conservation safety review, but its rankings are never delivered as an old-version ranking and
+    are ineligible for commit (``weights_verified=False``, ``resolution_reason`` explains why).
+    """
 
     batch_id: str
     profile_version: int
@@ -88,6 +94,8 @@ class PaperRankResult:
     pre_rankings: dict[str, tuple[RankedLotScore, ...]]
     post_rankings: dict[str, tuple[RankedLotScore, ...]]
     quarantined_records: tuple[QuarantinedLotRecord, ...]
+    weights_verified: bool = True
+    resolution_reason: str = "PINNED_CHECKPOINT"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +103,8 @@ class PaperRankResult:
             "profile_version": self.profile_version,
             "base_checkpoint_id": self.base_checkpoint.checkpoint_id,
             "next_checkpoint_id": self.next_checkpoint.checkpoint_id if self.next_checkpoint else None,
+            "weights_verified": self.weights_verified,
+            "resolution_reason": self.resolution_reason,
             "intake_stats": self.intake_stats.to_dict(),
             "safety_verdict": self.safety_verdict.to_dict(),
             "reduction": self.reduction.to_dict(),

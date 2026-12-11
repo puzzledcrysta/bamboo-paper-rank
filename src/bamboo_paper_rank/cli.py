@@ -72,16 +72,18 @@ def run_bench_command(items: int = 600, batches: int = 30, seed: int = 202611) -
 
 
 def run_fault_replay_command(seed: int = 202611) -> dict[str, object]:
-    """Run 5-mode parity fuzzer and concurrent profile-rollback dirty-state replay."""
+    """Run 5-mode parity fuzzer, concurrent profile-rollback replay, and missing-weights probe."""
     probe = FolioProbeService()
     parity = probe.run_five_mode_parity_probe(seed=seed)
     rollback = probe.run_rollback_isolation_probe(seed=seed)
-    passed = parity.passed and rollback.passed
+    missing = probe.run_missing_weights_probe(seed=seed)
+    passed = parity.passed and rollback.passed and missing.passed
     return {
         "command": "fault-replay",
         "passed": passed,
         "five_mode_parity": parity.to_dict(),
         "rollback_isolation": rollback.to_dict(),
+        "missing_weights": missing.to_dict(),
     }
 
 

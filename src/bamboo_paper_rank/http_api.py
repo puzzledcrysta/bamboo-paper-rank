@@ -9,7 +9,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .archive_db.contracts import OptimisticLockError, ProfileNotFoundError
+from .archive_db.contracts import OptimisticLockError, ProfileNotFoundError, StaleCheckpointError
 from .archive_db.service import ArchiveDbService
 from .folio_intake.contracts import FolioCandidate
 from .paper_ranker.service import PaperRankerService
@@ -77,6 +77,13 @@ class BambooPaperHttpApp:
                 "actual_revision": exc.actual_revision,
                 "detail": str(exc),
             }
+        except StaleCheckpointError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": "stale_checkpoint_rejected",
+                "checkpoint_profile_version": exc.checkpoint_profile_version,
+                "active_profile_version": exc.active_profile_version,
+                "detail": str(exc),
+            }
         except ProfileNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "profile_or_checkpoint_not_found", "detail": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:
@@ -105,12 +112,15 @@ class BambooPaperHttpApp:
     def _handle_get_audit(self, limit: int) -> tuple[int, dict[str, Any]]:
         commits = self._db.list_recent_commits(limit=limit)
         quarantines = self._db.list_quarantined_lots(limit=limit)
+        rollbacks = self._db.list_rollback_events(limit=limit)
         return HTTPStatus.OK, {
             "db_revision": self._db.get_current_revision(),
             "commit_count": len(commits),
             "quarantined_count": len(quarantines),
+            "rollback_count": len(rollbacks),
             "commits": [c.to_dict() for c in commits],
             "quarantined_lots": [q.to_dict() for q in quarantines],
+            "rollback_events": [r.to_dict() for r in rollbacks],
         }
 
     def _handle_post_rank(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -154,6 +164,8 @@ class BambooPaperHttpApp:
             "db_revision": outcome.db_revision,
             "profile_version": outcome.commit_entry.profile_version,
             "checkpoint_id": outcome.commit_entry.checkpoint_id,
+            "weights_verified": result.weights_verified,
+            "resolution_reason": result.resolution_reason,
             "rankings": {
                 qid: [row.to_dict() for row in rows] for qid, rows in result.post_rankings.items()
             },
@@ -175,7 +187,10 @@ class BambooPaperHttpApp:
             target_checkpoint_id=target_ckpt,
             reason=reason,
         )
-        return HTTPStatus.OK, res.to_dict()
+        payload = res.to_dict()
+        latest = self._db.list_rollback_events(limit=1)
+        payload["rollback_id"] = latest[0].rollback_id if latest else None
+        return HTTPStatus.OK, payload
 
 
 def _make_handler(app: BambooPaperHttpApp) -> type[BaseHTTPRequestHandler]:

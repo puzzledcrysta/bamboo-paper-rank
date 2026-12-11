@@ -44,6 +44,19 @@
 
 确保任意输入排列或分片合并顺序下，同分候选的输出顺序完全确定。
 
+## 4.1 权重归属校验与旧版本缺失裁决
+
+`PaperRankResult` 附带 `weights_verified` 与 `resolution_reason` 两个裁决字段：
+
+- `EXPLICIT_CHECKPOINT` / `ACTIVE_CHECKPOINT` / `PINNED_CHECKPOINT`：有效权重已证实归属于被锁定的配置版本，`weights_verified = True`。
+- `EXPLICIT_CHECKPOINT_PROFILE_MISMATCH`：调用方显式传入的检查点与锁定配置版本不一致，`weights_verified = False`。
+- `MISSING_PINNED_CHECKPOINT`：锁定的旧配置版本已无对应检查点（旧版权重缺失）。此时**安全复查仍照常执行**（酸性/色差/缺失通道隔离、批次 HOLD 裁决不受影响），但：
+  - 不进行权重更新（`next_checkpoint` 与 `update_outcome` 均为 `None`）；
+  - 榜单不得作为旧版榜单交付：`rank_audit` 追加原因码 `WEIGHTS_UNVERIFIED_FOR_PINNED_PROFILE`，批次状态置为 `HELD`，禁止提交或推进检查点；
+  - `commit_entry.summary` 落库 `weights_verified` 与 `resolution_reason`，供对账审计。
+
+系统处于该状态时不会静默借用其他版本的权重冒充旧版权重。
+
 ## 5. HTTP JSON 接口契约
 
 ### `POST /api/paper/rank`
@@ -60,7 +73,9 @@
   "candidates": []
 }
 ```
-返回字段包含 `status`（`COMMITTED` / `REPLAYED` / `HELD` / `SCORED_ONLY`）、`profile_version`、`checkpoint_id`、`rankings`、`audit`、`quarantined_count`。
+返回字段包含 `status`（`COMMITTED` / `REPLAYED` / `HELD` / `SCORED_ONLY`）、`profile_version`、`checkpoint_id`、`weights_verified`、`resolution_reason`、`rankings`、`audit`、`quarantined_count`。
+
+若在途请求在其锁定版本被并发回滚替换后才尝试提交检查点，服务返回 `409` 且 `error = "stale_checkpoint_rejected"`，不改变生效版本或检查点。
 
 ### `POST /api/paper/rollback`
 请求体：
@@ -71,4 +86,4 @@
   "reason": "revert drifting calibration"
 }
 ```
-返回回滚后的活跃 `profile_version`、`checkpoint_id` 与最新数据库 `revision`。
+返回回滚后的活跃 `profile_version`、`checkpoint_id`、最新数据库 `revision` 与本次 `rollback_id`。回滚原因在同一原子事务内写入 `rollback_log`，可通过 `GET /api/paper/audit` 的 `rollback_events` 查询。

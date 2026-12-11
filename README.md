@@ -39,9 +39,9 @@ PYTHONPATH=src python3 -m bamboo_paper_rank.cli serve --host 127.0.0.1 --port 18
 | `grain_gate` | 酸性纸张与严重色差硬隔离、基于 MAD 的纤维离群降权及修补安全阈值裁决 |
 | `laid_reduce` | 基于精确充分统计量的单条/微批/整批/乱序/分片五模式等价特征与成对精排梯度归约 |
 | `paper_ranker` | 精排权重累积、梯度 L2 范数裁剪、步长衰减更新与确定性平局消歧 Top-K 打分 |
-| `archive_db` | SQLite WAL 持久化（特征规则版本、模型检查点、幂等提交日志、隔离纸样表）与回滚隔离 |
-| `rank_audit` | 更新前后排序一致性 SHA-256 摘要、NDCG/RMSE/漂移对账指标与异常批次暂缓裁决 |
-| `folio_probe` | 五模式数值等价模糊回放、并发配置回滚脏状态回放与 `tracemalloc` 有界内存基准 |
+| `archive_db` | SQLite WAL 持久化（特征规则版本、模型检查点、幂等提交日志、隔离纸样表、回滚审计表）与回滚隔离；拒绝在途请求覆盖回滚后的生效版本 |
+| `rank_audit` | 更新前后排序一致性 SHA-256 摘要、NDCG/RMSE/漂移对账指标、旧版权重缺失时的“复查不停、榜单不交付”裁决与异常批次暂缓 |
+| `folio_probe` | 五模式数值等价模糊回放、并发配置回滚脏状态回放、旧版权重缺失裁决回放与 `tracemalloc` 有界内存基准 |
 
 ## HTTP 接口说明
 
